@@ -210,6 +210,8 @@ def rank_by_press(articles: list[dict], mode: str) -> list[dict]:
     seeded = sorted(articles, key=lambda a: (a["press"], -a["when"].timestamp()))
     clusters = cluster_articles(seeded)
 
+    order_by = getattr(config, "ORDER_BY", "coverage")
+
     ordered = []
     for c in clusters:
         best = min(x["press"] for x in c["items"])
@@ -218,7 +220,8 @@ def rank_by_press(articles: list[dict], mode: str) -> list[dict]:
         # 대표: 최고 순위 언론사 기사 중 가장 최신
         rep = max((x for x in c["items"] if x["press"] == best),
                   key=lambda x: x["when"])
-        count = len(c["items"])
+        # 보도량 = 이 내용을 다룬 서로 다른 언론사 수 (같은 언론사 여러 건은 1곳)
+        count = len({press_key(x["source"]) for x in c["items"]})
         if count > 1:
             rep = dict(rep, source=f'{rep["source"]} 외 {count - 1}곳')
         newest = max(x["when"].timestamp() for x in c["items"])
@@ -228,7 +231,14 @@ def rank_by_press(articles: list[dict], mode: str) -> list[dict]:
             tie = (min(x["order"] for x in c["items"]),)
         else:  # "cluster": 보도량 많은 순 → 최신순
             tie = (-count, -newest)
-        ordered.append(((best,) + tie, rep))
+
+        if order_by == "press":
+            # 언론사 순위 먼저 → 같은 언론사끼리는 카드의 rank 방식
+            key = (best,) + tie
+        else:
+            # "coverage": 보도량(언론사 수) 많은 순 → 같으면 언론사 순위 → 최신순
+            key = (-count, best, -newest)
+        ordered.append((key, rep))
 
     ordered.sort(key=lambda t: t[0])
     return [rep for _, rep in ordered]

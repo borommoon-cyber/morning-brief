@@ -107,13 +107,49 @@ STOPWORDS = {"속보", "단독", "종합", "포토", "영상", "사진", "그래
              "기자", "오늘", "내일", "일보", "인터뷰", "칼럼", "사설"}
 
 # 두 기사를 같은 사건으로 볼 기준 (0~1, 높을수록 깐깐하게 묶음)
-CLUSTER_THRESHOLD = 0.4
+#   낮추면 더 많이 묶이고(중복 감소), 높이면 덜 묶인다(다른 기사가 합쳐질 위험 감소).
+CLUSTER_THRESHOLD = 0.45
+
+# 제목 앞뒤의 [속보], (종합) 같은 꼬리표
+TAG_PATTERN = re.compile(r"\[[^\]]*\]|\([^)]*\)|【[^】]*】|<[^>]*>")
+
+# 같은 뜻의 다른 표기
+SYNONYMS = {"美": "미국", "中": "중국", "日": "일본", "北": "북한", "軍": "군",
+            "證": "증권", "與": "여당", "野": "야당"}
 
 
-def title_tokens(title: str) -> set:
-    """제목에서 두 글자 이상 단어만 뽑는다. (조사·기호는 자연히 걸러짐)"""
-    words = re.findall(r"[가-힣A-Za-z0-9]{2,}", title)
-    return {w for w in words if w not in STOPWORDS}
+def bigrams(text: str) -> set:
+    """한글/영문 단어를 두 글자씩 잘라 모은다. (예: '소비자물가' → 소비, 비자, 자물, 물가)"""
+    out = set()
+    for w in re.findall(r"[가-힣]+|[a-z]+", text.lower()):
+        if w in STOPWORDS:
+            continue
+        out.update(w[i:i + 2] for i in range(len(w) - 1))
+    return out
+
+
+def title_features(title: str, ignore: set) -> set:
+    """
+    제목을 비교용 조각 묶음으로 바꾼다.
+      · 두 글자 조각: '물가상승률'과 '물가'처럼 붙여 쓴 말도 겹치는 부분을 찾는다
+      · 숫자: '2.7%', '5,400억'처럼 사건을 특정하는 숫자 ('5,400' = '5400')
+      · '지난달' → 실제 달 이름 ('11월'), 美 → 미국 등 표기 통일
+      · ignore: 카드 검색어 조각 (두산 카드에서 '두산'이 모든 기사를 묶지 않도록)
+    """
+    t = TAG_PATTERN.sub(" ", title)
+    last_month = (NOW.month - 2) % 12 + 1
+    t = t.replace("지난달", f"{last_month}월").replace("전월", f"{last_month}월")
+    t = t.replace("이번달", f"{NOW.month}월").replace("이달", f"{NOW.month}월")
+    for k, v in SYNONYMS.items():
+        t = t.replace(k, v)
+    t = re.sub(r"(\d),(\d)", r"\1\2", t)
+    nums = {"#" + n for n in re.findall(r"\d+(?:\.\d+)?", t)}
+    return (bigrams(t) - ignore) | nums
+
+
+# 카드 기사의 이 비율 이상에 들어 있는 조각은 비교에서 뺀다.
+# (두산 카드의 '두산'처럼 거의 모든 기사에 있는 말이 서로 다른 기사를 묶지 않도록)
+COMMON_RATIO = 0.4
 
 
 def cluster_articles(articles: list[dict]) -> list[dict]:
@@ -121,30 +157,46 @@ def cluster_articles(articles: list[dict]) -> list[dict]:
     제목이 비슷한 기사끼리 묶는다.
     같은 사건을 여러 언론사가 보도했다면 그만큼 중요한 뉴스로 본다.
 
-    반환값: [{"items": [기사, ...], "tokens": {단어, ...}}, ...]
+    비슷함 = 겹치는 조각 수 ÷ 더 짧은 제목의 조각 수
+    두 기사가 기준 이상으로 비슷하면 같은 묶음 (A~B, B~C 이면 A·B·C 한 묶음).
+    묶음 안 기사 순서는 입력 순서를 유지한다.
+
+    반환값: [{"items": [기사, ...]}, ...]
     """
-    clusters = []
+    feats = [title_features(a["title"], set()) for a in articles]
 
-    for a in articles:
-        tokens = title_tokens(a["title"])
-        if not tokens:
+    # 대부분의 기사에 공통으로 있는 조각 제거
+    df = {}
+    for f in feats:
+        for x in f:
+            df[x] = df.get(x, 0) + 1
+    limit = max(5, len(articles) * COMMON_RATIO)
+    common = {x for x, n in df.items() if n > limit}
+    feats = [f - common for f in feats]
+
+    # 비슷한 쌍끼리 같은 묶음으로 (union-find)
+    parent = list(range(len(articles)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(len(articles)):
+        if not feats[i]:
             continue
+        for j in range(i):
+            if not feats[j]:
+                continue
+            score = len(feats[i] & feats[j]) / min(len(feats[i]), len(feats[j]))
+            if score >= CLUSTER_THRESHOLD:
+                parent[root(i)] = root(j)
 
-        # 기존 묶음 중 가장 비슷한 것을 찾는다.
-        # 공통 단어 수 ÷ 더 짧은 쪽 단어 수 → 제목 길이가 달라도 비교 가능
-        best, best_score = None, 0.0
-        for c in clusters:
-            common = len(tokens & c["tokens"])
-            score = common / min(len(tokens), len(c["tokens"]))
-            if score > best_score:
-                best, best_score = c, score
-
-        if best and best_score >= CLUSTER_THRESHOLD:
-            best["items"].append(a)
-        else:
-            clusters.append({"items": [a], "tokens": tokens})
-
-    return clusters
+    groups = {}
+    for i, a in enumerate(articles):
+        groups.setdefault(root(i), []).append(a)
+    return [{"items": items} for items in groups.values()]
 
 
 def normalize(title: str) -> str:

@@ -152,6 +152,88 @@ def normalize(title: str) -> str:
     return re.sub(r"[\W_]+", "", title.lower())[:30]
 
 
+# ---------------------------------------------------------------------
+# 언론사 순위 (config.PRESS_RANK)
+# ---------------------------------------------------------------------
+UNRANKED = 10_000          # 목록에 없는 언론사의 순위 (맨 뒤)
+unranked_seen = set()      # 로그로 알려줄 '순위 밖 언론사' 이름들
+
+
+def press_key(name: str) -> str:
+    """언론사 이름 비교용 키: 소문자로, 공백·기호 제거."""
+    return re.sub(r"[\W_]+", "", (name or "").lower())
+
+
+def build_press_table() -> dict:
+    """'정규화한 이름 → 순위(0부터)' 표를 만든다. 별칭도 같은 순위로 등록."""
+    table = {}
+    for i, name in enumerate(config.PRESS_RANK):
+        table.setdefault(press_key(name), i)
+        for alias in getattr(config, "PRESS_ALIASES", {}).get(name, []):
+            table.setdefault(press_key(alias), i)
+    return table
+
+
+PRESS_TABLE = build_press_table()
+
+
+def press_rank(source: str) -> int:
+    """
+    언론사 이름의 순위를 돌려준다. (0 = 1위, 목록에 없으면 UNRANKED)
+    정확히 같은 이름을 먼저 찾고, 없으면 끝의 '뉴스/news'를 뗀 이름으로 찾는다.
+    (예: "JTBC 뉴스" → JTBC, "KBS News" → KBS. 단 "연합뉴스"는 그대로 연합뉴스)
+    """
+    key = press_key(source)
+    if key in PRESS_TABLE:
+        return PRESS_TABLE[key]
+    for suffix in ("뉴스", "news"):
+        if key.endswith(suffix) and key[: -len(suffix)] in PRESS_TABLE:
+            return PRESS_TABLE[key[: -len(suffix)]]
+    if source:
+        unranked_seen.add(source)
+    return UNRANKED
+
+
+def rank_by_press(articles: list[dict], mode: str) -> list[dict]:
+    """
+    언론사 순위대로 기사를 정렬하고, 같은 내용은 가장 높은 순위 언론사 기사만 남긴다.
+
+      1) 높은 순위 언론사 기사부터 차례로 '같은 내용 묶음'을 만든다.
+         → 1위 기사가 먼저 묶음을 만들고, 뒤 순위의 같은 내용은 그 묶음에 흡수된다.
+      2) 묶음마다 대표 = 묶음 안에서 순위가 가장 높은 언론사 기사.
+      3) 대표 언론사 순위 → (같은 언론사끼리는) 카드의 rank 방식 순서로 정렬.
+    """
+    for a in articles:
+        a["press"] = press_rank(a["source"])
+
+    # 순위 높은 언론사 → 같은 언론사면 최신 기사가 먼저 묶음의 중심이 되도록
+    seeded = sorted(articles, key=lambda a: (a["press"], -a["when"].timestamp()))
+    clusters = cluster_articles(seeded)
+
+    ordered = []
+    for c in clusters:
+        best = min(x["press"] for x in c["items"])
+        if best == UNRANKED and getattr(config, "PRESS_ONLY", False):
+            continue
+        # 대표: 최고 순위 언론사 기사 중 가장 최신
+        rep = max((x for x in c["items"] if x["press"] == best),
+                  key=lambda x: x["when"])
+        count = len(c["items"])
+        if count > 1:
+            rep = dict(rep, source=f'{rep["source"]} 외 {count - 1}곳')
+        newest = max(x["when"].timestamp() for x in c["items"])
+        if mode == "recent":
+            tie = (-rep["when"].timestamp(),)
+        elif mode == "top":
+            tie = (min(x["order"] for x in c["items"]),)
+        else:  # "cluster": 보도량 많은 순 → 최신순
+            tie = (-count, -newest)
+        ordered.append(((best,) + tie, rep))
+
+    ordered.sort(key=lambda t: t[0])
+    return [rep for _, rep in ordered]
+
+
 # =====================================================================
 # 2. 뉴스 카드 만들기
 # =====================================================================
@@ -185,27 +267,10 @@ def build_news_cards() -> list[dict]:
             and not any(w in a["title"] for w in card["exclude"])
         ]
 
-        # --- (3) 정렬 ---
-        rank = card.get("rank", "cluster")
-
-        if rank == "cluster":
-            clusters = cluster_articles(kept)
-            # 보도량 많은 순 → 같으면 최신순
-            clusters.sort(key=lambda c: (-len(c["items"]),
-                                         -max(x["when"].timestamp() for x in c["items"])))
-            ordered = []
-            for c in clusters:
-                # 묶음 안에서는 가장 최신 기사를 대표로 보여준다.
-                rep = max(c["items"], key=lambda x: x["when"])
-                count = len(c["items"])
-                if count > 1:
-                    # 몇 곳에서 보도했는지 표시 (화면의 회색 글씨 부분)
-                    rep = dict(rep, source=f'{rep["source"]} 외 {count - 1}곳')
-                ordered.append(rep)
-        elif rank == "recent":
-            ordered = sorted(kept, key=lambda a: a["when"], reverse=True)
-        else:  # "top" : 구글이 준 순서 유지
-            ordered = sorted(kept, key=lambda a: a["order"])
+        # --- (3) 정렬: 언론사 순위가 먼저, 같은 언론사 안에서는 rank 방식 ---
+        #   같은 내용은 가장 높은 순위 언론사 기사 하나만 남긴다.
+        #   (회색 글씨 "외 N곳" = 같은 내용을 다룬 다른 언론사 수)
+        ordered = rank_by_press(kept, card.get("rank", "cluster"))
 
         # --- (4) 중복 제거 후 개수 제한 ---
         picked = []
@@ -362,6 +427,10 @@ def render(cards: list[dict], teams: list[dict]) -> str:
 if __name__ == "__main__":
     cards = build_news_cards()
     teams = build_baseball()
+
+    # 순위 목록에 없는 언론사 이름 (config.PRESS_ALIASES 에 추가할 때 참고)
+    if unranked_seen:
+        print("[순위 밖 언론사] " + ", ".join(sorted(unranked_seen)))
 
     # GitHub Pages 는 docs 폴더의 index.html 을 웹페이지로 보여준다.
     output = BASE_DIR / "docs" / "index.html"

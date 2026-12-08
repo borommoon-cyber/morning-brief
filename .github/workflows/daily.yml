@@ -10,9 +10,9 @@ name: 아침 브리핑
 on:
   schedule:
     # cron 은 UTC 기준. 한국시간 = UTC + 9시간
-    # "5 23 * * *" = UTC 23:05 = 한국시간 08:05
-    # ※ GitHub 예약 실행은 수 분~수십 분 늦어질 수 있음
-    - cron: "5 23 * * *"
+    # "30 23 * * *" = UTC 전날 23:30 = 한국시간 당일 08:30
+    # ※ GitHub 예약 실행은 수 분~수 시간 늦어질 수 있음
+    - cron: "30 23 * * *"
   workflow_dispatch:      # Actions 탭의 'Run workflow' 버튼으로 수동 실행 가능
 
 permissions:
@@ -42,5 +42,5 @@ jobs:
           git config user.name "brief-bot"
           git config user.email "brief-bot@users.noreply.github.com"
           git add docs/index.html
-          git diff --staged --quiet || git commit -m "brief $(date -u +%F)"
+          git diff --staged --quiet || git commit -m "brief $(TZ=Asia/Seoul date +%F)"   # 한국 날짜
           git push
